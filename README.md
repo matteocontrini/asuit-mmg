@@ -9,7 +9,6 @@ Scrapes ASUIT medical doctors (medici di medicina generale) and posts changes to
 
 - Tracks doctor availability changes
 - Supports ambito or comune search modes
-- Caches doctor locations (7-day expiry by default)
 - Groups notifications by availability status
 - First-run initialization (no spam on initial setup)
 - Detects both list changes (doctors added/removed) and availability status changes
@@ -43,36 +42,37 @@ cp .env.example .env
 
 Edit the `.env` file with the following variables:
 
-### Required Variables
+### Required variables
 
 - `BOT_TOKEN`: Your Telegram bot token (get from [@BotFather](https://t.me/botfather))
 - `CHANNEL_ID`: Telegram channel ID (e.g., `-1001234567890`) or username (e.g., `@your_channel`)
 - `SEARCH_MODE`: Either `ambito` or `comune`
 
-### Search Mode Configuration
+### Search mode configuration
+
+Find the values in the comune dropdown of the [search page](https://www.asuit.tn.it/mmgpls?search_type=comune). Each comune shows its ambito below the name.
 
 **For ambito mode:**
-- `AMBITO_ID`: The ambito number (e.g., `46`)
+- `AMBITO_NAME`: The ambito, as shown in the comune dropdown. The script searches every comune of the ambito.
 
-Example:
+Example (Alto Garda e Ledro):
 ```bash
 SEARCH_MODE=ambito
-AMBITO_ID=46
+AMBITO_NAME=TN - SANITARIO CENTRO SUD 2
 ```
 
 **For comune mode:**
-- `COMUNE_CODE`: The comune code (e.g., `022006-46`)
+- `COMUNE_CODE`: The ISTAT code of the comune (e.g., `022006` for Arco)
 
 Example:
 ```bash
 SEARCH_MODE=comune
-COMUNE_CODE=022006-46
+COMUNE_CODE=022006
 ```
 
-### Optional Variables
+### Optional variables
 
 - `DATA_DIR`: Directory where `doctor_state.json` will be stored (default: current directory)
-- `LOCATION_CACHE_DAYS`: Number of days before location cache expires (default: `7`)
 
 ## Usage
 
@@ -82,16 +82,16 @@ Run the scraper manually:
 uv run python main.py
 ```
 
-### First Run
+### First run
 
-On the first run, the script will:
+On the first run, or when the state file has an older format, the script will:
 1. Scrape the current list of doctors
 2. Save the state to `doctor_state.json`
 3. Exit without posting to Telegram
 
 This prevents spamming your channel with all existing doctors.
 
-### Subsequent Runs
+### Subsequent runs
 
 On subsequent runs, the script will:
 1. Scrape the current list of doctors
@@ -104,28 +104,18 @@ On subsequent runs, the script will:
 
 Schedule the scraper to run periodically using cron.
 
-## How It Works
+## How it works
 
-1. **State Management**: The script maintains a `doctor_state.json` file that tracks:
-   - All doctors and their availability status
-   - Cached location information with timestamps
+The script reads the [ASUIT doctor search](https://www.asuit.tn.it/mmgpls?search_type=comune):
 
-2. **Change Detection**: On each run, the script compares the current scrape with the saved state to detect:
-   - New doctors added to the list
-   - Doctors removed from the list
-   - Changes in availability status for existing doctors
+1. It loads the list of comuni and picks the ones to search: every comune of `AMBITO_NAME`, or only `COMUNE_CODE`.
+2. It searches each comune and reads the name and availability of each doctor. A doctor who works in more than one comune appears in each search, so the script collects all their comuni.
+3. It identifies each doctor by their numeric code, taken from the search-by-name dropdown.
+4. It compares the doctors with `doctor_state.json` and finds the doctors added, the doctors removed and the changes in availability.
+5. If there are changes, it posts one Telegram message, with added doctors grouped by availability and a button that links to the search page.
+6. It saves the current doctors to `doctor_state.json`.
 
-3. **Location Scraping**:
-   - For new doctors or doctors with changed status, the script scrapes their individual detail page
-   - Locations are cached for 7 days (configurable) to reduce load on the ASUIT server
-
-4. **Telegram Notifications**:
-   - Changes are grouped by type (added/removed/changed)
-   - Added doctors are further grouped by availability status
-   - Each notification includes doctor names and their locations
-   - A button links to the search page
-
-## Telegram Message Example
+## Telegram message example
 
 ```
 🏥 Aggiornamento medici di medicina generale
@@ -133,15 +123,15 @@ Schedule the scraper to run periodically using cron.
 ➕ Medici aggiunti (2):
 
 Disponibile:
-  • **Mario Rossi** (ARCO, RIVA DEL GARDA)
+  • **ROSSI MARIO** (ARCO, RIVA DEL GARDA)
 
-Nessuna Disponibilità:
-  • **Laura Bianchi** (TRENTO)
+Limitata:
+  • **BIANCHI LAURA** (LEDRO)
 
 ➖ Medici rimossi (1):
-  • **Giovanni Verdi** (ROVERETO)
+  • **VERDI GIOVANNI** (DRO)
 
 🔄 Cambio disponibilità (1):
-  • **Paolo Neri** (ARCO)
-    Nessuna Disponibilità → Disponibile
+  • **NERI PAOLO** (ARCO)
+    Non disponibile → Disponibile
 ```

@@ -6,9 +6,21 @@ import time
 from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from dotenv import load_dotenv
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+
+
+BASE_URL = 'https://www.asuit.tn.it'
+SEARCH_PAGE_URL = f'{BASE_URL}/mmgpls'
+
+# Load the comuni list with search_type=comune, because the page shows
+# "No municipality data available" without it
+COMUNE_LIST_URL = f'{SEARCH_PAGE_URL}?search_type=comune'
+
+# Reinitialize state files with another version, so that a format change
+# doesn't report every doctor as changed
+STATE_VERSION = 2
 
 
 # Configuration Functions
@@ -19,24 +31,30 @@ def get_data_file_path() -> str:
     return os.path.join(data_dir, 'doctor_state.json')
 
 
-def load_state() -> dict[str, Any]:
+def load_state() -> dict[str, Any] | None:
     """
     Load doctor state from JSON file.
 
     Returns:
-        dict with keys 'doctors' and 'location_cache'
-        Empty dicts if file doesn't exist
+        dict with keys 'version' and 'doctors'
+        None if the file doesn't exist, can't be parsed or has another version
     """
     file_path = get_data_file_path()
-    if os.path.exists(file_path):
-        try:
-            with open(file_path, encoding='utf-8') as f:
-                return json.load(f)
-        except json.JSONDecodeError as e:
-            print(f"Warning: Failed to parse state file: {e}")
-            print("Starting with empty state")
-            return {'doctors': {}, 'location_cache': {}}
-    return {'doctors': {}, 'location_cache': {}}
+    if not os.path.exists(file_path):
+        return None
+
+    try:
+        with open(file_path, encoding='utf-8') as f:
+            state = json.load(f)
+    except json.JSONDecodeError as e:
+        print(f"Warning: Failed to parse state file: {e}")
+        return None
+
+    if state.get('version') != STATE_VERSION:
+        print(f"State file has version {state.get('version')}, expected {STATE_VERSION}")
+        return None
+
+    return state
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -44,7 +62,7 @@ def save_state(state: dict[str, Any]) -> None:
     Save doctor state to JSON file.
 
     Args:
-        state: dict with 'doctors' and 'location_cache' keys
+        state: dict with 'version' and 'doctors' keys
     """
     file_path = get_data_file_path()
     os.makedirs(os.path.dirname(file_path) or '.', exist_ok=True)
@@ -52,196 +70,217 @@ def save_state(state: dict[str, Any]) -> None:
         json.dump(state, f, indent=2, ensure_ascii=False)
 
 
-def get_doctor_detail_url(doctor_id: str) -> str:
+def get_comune_search_url(comune_code: str) -> str:
     """
-    Build detail URL for a doctor.
+    Build the URL that lists the MMG of a comune.
 
     Args:
-        doctor_id: Doctor code
+        comune_code: ISTAT code of the comune (e.g., 022006)
+    """
+    return f"{SEARCH_PAGE_URL}?search_type=comune&codice_comune={comune_code}&cerca_mmg=1"
+
+
+def get_button_url() -> str:
+    """
+    Build the URL for the Telegram message button.
 
     Returns:
-        Full URL to doctor detail page
+        The results page in comune mode, the comune search page in ambito mode
     """
-    return f"https://servizi.apss.tn.it/ricmedico/medico.php?codMedicoMg={doctor_id}"
+    if os.getenv('SEARCH_MODE', '').lower() == 'comune':
+        return get_comune_search_url(os.getenv('COMUNE_CODE', ''))
+    return COMUNE_LIST_URL
 
 
-def get_search_url() -> str:
+def validate_search_config() -> None:
     """
-    Build search URL based on SEARCH_MODE env variable.
-
-    Returns:
-        Full URL for scraping doctor list
+    Check that SEARCH_MODE and the matching variable are set.
 
     Raises:
         ValueError: if SEARCH_MODE is invalid or required params missing
     """
-    base_url = 'https://servizi.apss.tn.it/ricmedico/listamedici.php'
     search_mode = os.getenv('SEARCH_MODE', '').lower()
 
     if search_mode == 'ambito':
-        ambito_id = os.getenv('AMBITO_ID')
-        if not ambito_id:
-            raise ValueError("AMBITO_ID required when SEARCH_MODE=ambito")
-        return f"{base_url}?tipoRicerca=ambito&tipoMedico=MMG&ambito={ambito_id}"
-
+        if not os.getenv('AMBITO_NAME'):
+            raise ValueError("AMBITO_NAME required when SEARCH_MODE=ambito")
     elif search_mode == 'comune':
-        comune_code = os.getenv('COMUNE_CODE')
-        if not comune_code:
+        if not os.getenv('COMUNE_CODE'):
             raise ValueError("COMUNE_CODE required when SEARCH_MODE=comune")
-        return f"{base_url}?tipoMedico=MMG&tipoRicerca=comune&comune={comune_code}&Ricerca=ricerca"
-
     else:
         raise ValueError(f"Invalid SEARCH_MODE: {search_mode}. Must be 'ambito' or 'comune'")
 
 
-def scrape_doctor_list() -> list[dict[str, str]]:
-    """
-    Scrape list of doctors from APSS website.
+# Scraping Functions
 
-    Returns:
-        List of doctor dicts with keys:
-        - id: doctor code (from medico.php?codMedicoMg=XXX)
-        - first_name: doctor's first name
-        - last_name: doctor's last name
-        - availability: availability status string
+def fetch_page(url: str) -> BeautifulSoup:
+    """
+    Fetch and parse a page.
 
     Raises:
         requests.RequestException: on HTTP errors
-        ValueError: if table structure doesn't match expected format
     """
-    url = get_search_url()
     response = requests.get(url, timeout=30)
     response.raise_for_status()
-    soup = BeautifulSoup(response.text, 'html.parser')
+    return BeautifulSoup(response.text, 'html.parser')
+
+
+def parse_comuni(soup: BeautifulSoup) -> list[dict[str, str]]:
+    """
+    Parse the comuni from the MMG comune dropdown.
+
+    Returns:
+        List of dicts with keys:
+        - code: ISTAT code (e.g., 022006)
+        - name: comune name (e.g., ARCO)
+        - ambito: group of comuni (e.g., TN - SANITARIO CENTRO SUD 2)
+
+    Raises:
+        ValueError: if the dropdown is missing or empty
+    """
+    options = soup.select('#comune_mmg_dropdown .medico-dropdown-option')
+    if not options:
+        raise ValueError("Comune dropdown not found or empty")
+
+    comuni = []
+    for option in options:
+        name = option.find('strong')
+        ambito = option.find('small')
+        comuni.append({
+            'code': option.get('data-value', ''),
+            'name': name.get_text(strip=True) if name else '',
+            'ambito': ambito.get_text(strip=True) if ambito else '',
+        })
+    return comuni
+
+
+def parse_doctor_ids(soup: BeautifulSoup) -> dict[str, str]:
+    """
+    Map each doctor page path to the doctor code, using the MMG name dropdown.
+
+    Returns:
+        dict like {'/mmgpls/andreasi-giacomo': '15837'}
+
+    Raises:
+        ValueError: if the dropdown is missing or empty
+    """
+    options = soup.select('#mmg_dropdown .medico-dropdown-option')
+    if not options:
+        raise ValueError("MMG name dropdown not found or empty")
+
+    return {
+        option['data-detail-url']: option['data-value']
+        for option in options
+        if option.get('data-detail-url') and option.get('data-value')
+    }
+
+
+def parse_comune_results(soup: BeautifulSoup) -> list[dict[str, str]]:
+    """
+    Parse the MMG results of a comune search.
+
+    Returns:
+        List of dicts with keys 'path', 'name' and 'availability'
+
+    Raises:
+        ValueError: if the page structure doesn't match the expected format
+    """
+    # Read the results from the MMG card, because the PLS card has its own
+    mmg_dropdown = soup.find(id='comune_mmg_dropdown')
+    mmg_card = mmg_dropdown.find_parent(class_='card') if mmg_dropdown else None
+    results = mmg_card.select_one('.search-results-comune') if isinstance(mmg_card, Tag) else None
+    if results is None:
+        raise ValueError("MMG results container not found in page")
 
     doctors = []
-
-    # Find table with doctor information
-    table = soup.find('table')
-    if not table:
-        raise ValueError("Doctor table not found in page")
-
-    # Find tbody and get rows from there
-    tbody = table.find('tbody')
-    if not tbody:
-        raise ValueError("Table body (tbody) not found in doctor table")
-
-    rows = tbody.find_all('tr')
-
-    # Process data rows
-    for row in rows:
-        cols = row.find_all('td')
-
-        if len(cols) < 4:
-            raise ValueError(f"Expected at least 4 columns in doctor row, found {len(cols)}")
-
-        first_name = cols[0].get_text(strip=True)
-        last_name = cols[1].get_text(strip=True)
-        availability = cols[2].get_text(strip=True)
-
-        # Extract doctor ID from detail link
-        detail_link = cols[3].find('a')
-        if not detail_link or 'href' not in detail_link.attrs:
-            raise ValueError(f"No detail link found for doctor: {first_name} {last_name}")
-
-        detail_url = detail_link['href']
-
-        # Extract doctor ID from URL (medico.php?codMedicoMg=XXX)
-        match = re.search(r'codMedicoMg=([^&]+)', detail_url)
+    for row in results.select('tr.medico-row'):
+        match = re.search(r"window\.location='([^']+)'", row.get('onclick', ''))
         if not match:
-            raise ValueError(f"Could not extract doctor ID from URL: {detail_url}")
+            raise ValueError(f"No detail link found in row: {row.get_text(' ', strip=True)}")
 
-        doctor_id = match.group(1)
+        name = row.find('strong')
+        badge = row.select_one('.disp-badge')
+        if not name or not badge or not badge.get('title'):
+            raise ValueError(f"Unexpected row format: {row.get_text(' ', strip=True)}")
 
         doctors.append({
-            'id': doctor_id,
-            'first_name': first_name,
-            'last_name': last_name,
-            'availability': availability
+            'path': match.group(1),
+            'name': name.get_text(strip=True),
+            'availability': badge['title'],
         })
 
     return doctors
 
 
-def scrape_doctor_locations(detail_url: str) -> list[str]:
+def select_comuni(comuni: list[dict[str, str]]) -> list[dict[str, str]]:
     """
-    Scrape location information from individual doctor page.
+    Pick the comuni to search, based on SEARCH_MODE.
 
-    Args:
-        detail_url: URL to doctor detail page (medico.php?codMedicoMg=XXX)
+    Raises:
+        ValueError: if AMBITO_NAME or COMUNE_CODE match no comune
+    """
+    if os.getenv('SEARCH_MODE', '').lower() == 'ambito':
+        ambito_name = os.getenv('AMBITO_NAME', '').strip()
+        selected = [c for c in comuni if c['ambito'].lower() == ambito_name.lower()]
+        if not selected:
+            ambiti = sorted({c['ambito'] for c in comuni})
+            raise ValueError(f"No comuni found for AMBITO_NAME={ambito_name!r}. Available: {', '.join(ambiti)}")
+        return selected
+
+    comune_code = os.getenv('COMUNE_CODE', '').strip()
+    selected = [c for c in comuni if c['code'] == comune_code]
+    if not selected:
+        raise ValueError(f"No comune found for COMUNE_CODE={comune_code!r}")
+    return selected
+
+
+def scrape_doctor_list() -> list[dict[str, Any]]:
+    """
+    Scrape the MMG of the configured comuni from the ASUIT website.
 
     Returns:
-        List of location strings (e.g., ["ARCO", "RIVA DEL GARDA"])
-        Empty list if no locations found or on error
+        List of doctor dicts with keys:
+        - id: doctor code (or the page path if the code is missing)
+        - name: last name and first name, as shown on the website
+        - availability: availability label (e.g., Disponibile, Limitata)
+        - locations: names of the searched comuni where the doctor works
+
+    Raises:
+        requests.RequestException: on HTTP errors
+        ValueError: if the page structure doesn't match the expected format
     """
-    try:
-        response = requests.get(detail_url, timeout=30)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.text, 'html.parser')
+    soup = fetch_page(COMUNE_LIST_URL)
+    comuni = select_comuni(parse_comuni(soup))
+    doctor_ids = parse_doctor_ids(soup)
+    print(f"Searching comuni: {', '.join(c['name'] for c in comuni)}")
 
-        locations = []
+    doctors: dict[str, dict[str, Any]] = {}
+    for comune in comuni:
+        # Rate limiting
+        time.sleep(1)
 
-        # Find all <b> tags that contain "Comune:"
-        bold_tags = soup.find_all('b')
+        page = fetch_page(get_comune_search_url(comune['code']))
+        for row in parse_comune_results(page):
+            doctor_id = doctor_ids.get(row['path'])
+            if not doctor_id:
+                print(f"Warning: No doctor code found for {row['path']}, using the path as ID")
+                doctor_id = row['path']
 
-        for tag in bold_tags:
-            text = tag.get_text(strip=True)
-            if text.startswith('Comune:'):
-                # Remove the "Comune: " prefix
-                location = text.replace('Comune:', '').strip()
-                if location and location not in locations:
-                    locations.append(location)
+            doctor = doctors.setdefault(doctor_id, {
+                'id': doctor_id,
+                'name': row['name'],
+                'availability': row['availability'],
+                'locations': [],
+            })
+            if comune['name'] not in doctor['locations']:
+                doctor['locations'].append(comune['name'])
 
-        return locations
-
-    except Exception as e:
-        print(f"Warning: Failed to scrape locations from {detail_url}: {e}")
-        return []
-
-
-def get_doctor_locations(doctor_id: str, detail_url: str, location_cache: dict[str, Any]) -> list[str]:
-    """
-    Get doctor locations from cache or scrape if needed.
-
-    Args:
-        doctor_id: Doctor code
-        detail_url: URL to doctor detail page
-        location_cache: Current location cache dict
-
-    Returns:
-        List of location strings
-        Updates location_cache with new data if scraped
-    """
-    cache_days = int(os.getenv('LOCATION_CACHE_DAYS', '7'))
-    cache_expiry_seconds = cache_days * 24 * 3600
-    current_time = int(time.time())
-
-    # Check if cached and not expired
-    if doctor_id in location_cache:
-        cached = location_cache[doctor_id]
-        if current_time - cached['timestamp'] < cache_expiry_seconds:
-            return cached['locations']
-
-    # Cache miss or expired - scrape
-    print(f"Scraping locations for doctor {doctor_id}...")
-    locations = scrape_doctor_locations(detail_url)
-
-    # Update cache
-    location_cache[doctor_id] = {
-        'locations': locations,
-        'timestamp': current_time
-    }
-
-    # Rate limiting
-    time.sleep(1)
-
-    return locations
+    return list(doctors.values())
 
 
 def detect_changes(
-        current_doctors: list[dict[str, str]],
+        current_doctors: list[dict[str, Any]],
         previous_state: dict[str, Any],
-        location_cache: dict[str, Any]
 ) -> dict[str, Any]:
     """
     Detect changes between current scrape and previous state.
@@ -249,65 +288,35 @@ def detect_changes(
     Args:
         current_doctors: List of doctor dicts from scrape_doctor_list()
         previous_state: Previous state dict with 'doctors' key
-        location_cache: Location cache dict (will be updated)
 
     Returns:
         dict with keys:
         - added: list of doctor dicts (new doctors)
         - removed: list of doctor dicts (removed doctors)
         - changed: list of tuples (doctor_dict, old_availability, new_availability)
-        - location_cache: updated location cache
     """
-    changes = {
-        'added': [],
-        'removed': [],
-        'changed': [],
-        'location_cache': location_cache
-    }
-
     current_ids = {d['id']: d for d in current_doctors}
     previous_ids = previous_state.get('doctors', {})
 
-    # Detect added doctors
-    for doc_id, doctor in current_ids.items():
-        if doc_id not in previous_ids:
-            # New doctor - fetch locations
-            locations = get_doctor_locations(
-                doctor['id'],
-                get_doctor_detail_url(doctor['id']),
-                location_cache
-            )
-            doctor['locations'] = locations
-            changes['added'].append(doctor)
+    changes: dict[str, Any] = {
+        'added': [d for doc_id, d in current_ids.items() if doc_id not in previous_ids],
+        'removed': [d for doc_id, d in previous_ids.items() if doc_id not in current_ids],
+        'changed': [],
+    }
 
-    # Detect removed doctors
-    for doc_id, doctor in previous_ids.items():
-        if doc_id not in current_ids:
-            # Get locations from cache (may be stale but that's ok)
-            cached = location_cache.get(doc_id, {})
-            doctor['locations'] = cached.get('locations', [])
-            changes['removed'].append(doctor)
-
-    # Detect availability changes
     for doc_id, current_doctor in current_ids.items():
-        if doc_id in previous_ids:
-            previous_doctor = previous_ids[doc_id]
-            if current_doctor['availability'] != previous_doctor['availability']:
-                # Status changed - fetch fresh locations
-                locations = get_doctor_locations(
-                    current_doctor['id'],
-                    get_doctor_detail_url(current_doctor['id']),
-                    location_cache
-                )
-                current_doctor['locations'] = locations
-                changes['changed'].append((
-                    current_doctor,
-                    previous_doctor['availability'],
-                    current_doctor['availability']
-                ))
+        previous_doctor = previous_ids.get(doc_id)
+        if previous_doctor and current_doctor['availability'] != previous_doctor['availability']:
+            changes['changed'].append((
+                current_doctor,
+                previous_doctor['availability'],
+                current_doctor['availability']
+            ))
 
     return changes
 
+
+# Telegram Functions
 
 def escape_markdown(text: str) -> str:
     """Escape special characters for Telegram MarkdownV2."""
@@ -319,9 +328,8 @@ def escape_markdown(text: str) -> str:
 
 def format_doctor(doctor: dict[str, Any]) -> str:
     """Format single doctor entry."""
-    name = f"{doctor['first_name']} {doctor['last_name']}"
-    locations = ', '.join(doctor.get('locations', [])) if doctor.get('locations') else 'N/A'
-    return f"  • *{escape_markdown(name)}* \\({escape_markdown(locations)}\\)"
+    locations = ', '.join(doctor.get('locations', [])) or 'N/A'
+    return f"  • *{escape_markdown(doctor['name'])}* \\({escape_markdown(locations)}\\)"
 
 
 def format_telegram_message(changes: dict[str, Any]) -> str:
@@ -346,10 +354,7 @@ def format_telegram_message(changes: dict[str, Any]) -> str:
         # Group added doctors by availability
         availability_groups: dict[str, list] = {}
         for doctor in changes['added']:
-            avail = doctor['availability']
-            if avail not in availability_groups:
-                availability_groups[avail] = []
-            availability_groups[avail].append(doctor)
+            availability_groups.setdefault(doctor['availability'], []).append(doctor)
 
         for avail_status, doctors in availability_groups.items():
             message_parts.append(f"\n_{escape_markdown(avail_status)}_:")
@@ -366,10 +371,8 @@ def format_telegram_message(changes: dict[str, Any]) -> str:
     if changes['changed']:
         message_parts.append(f"\n🔄 *Cambio disponibilità* \\({len(changes['changed'])}\\):")
         for doctor, old_avail, new_avail in changes['changed']:
-            name = f"{doctor['first_name']} {doctor['last_name']}"
-            locations = ', '.join(doctor.get('locations', [])) if doctor.get('locations') else 'N/A'
             message_parts.append(
-                f"  • *{escape_markdown(name)}* \\({escape_markdown(locations)}\\)\n"
+                f"{format_doctor(doctor)}\n"
                 f"    {escape_markdown(old_avail)} → {escape_markdown(new_avail)}"
             )
 
@@ -397,7 +400,7 @@ async def post_to_telegram(changes: dict[str, Any]) -> None:
 
     # Create inline keyboard with link to search page
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔗 Cerca medico", url=get_search_url())]
+        [InlineKeyboardButton("🔗 Cerca medico", url=get_button_url())]
     ])
 
     await bot.send_message(
@@ -420,16 +423,12 @@ def main() -> int:
         print(f"Error: Missing required env vars: {', '.join(missing_vars)}")
         return 1
 
-    # Validate search URL can be built
-    search_url = get_search_url()
-    print(f"Search URL: {search_url}")
-
-    # Check if first run
-    is_first_run = not os.path.exists(get_data_file_path())
+    validate_search_config()
 
     # Load previous state
     state = load_state()
-    print(f"Loaded state with {len(state.get('doctors', {}))} doctors")
+    if state is not None:
+        print(f"Loaded state with {len(state['doctors'])} doctors")
 
     # Scrape current doctor list
     current_doctors = scrape_doctor_list()
@@ -439,36 +438,27 @@ def main() -> int:
         print("Error: No doctors found in scrape")
         return 1
 
+    new_state = {
+        'version': STATE_VERSION,
+        'doctors': {d['id']: d for d in current_doctors},
+    }
+
     # First run: initialize state without posting
-    if is_first_run:
+    if state is None:
         print("First run: initializing state")
-
-        # Build initial state (don't fetch locations on first run)
-        new_state = {
-            'doctors': {d['id']: d for d in current_doctors},
-            'location_cache': {}
-        }
-
         save_state(new_state)
         print(f"✓ Initialized state with {len(current_doctors)} doctors")
         print("Future runs will detect and post changes")
         return 0
 
     # Detect changes
-    location_cache = state.get('location_cache', {})
-    changes = detect_changes(current_doctors, state, location_cache)
+    changes = detect_changes(current_doctors, state)
 
     total_changes = len(changes['added']) + len(changes['removed']) + len(changes['changed'])
     print(f"Detected {total_changes} changes:")
     print(f"  Added: {len(changes['added'])}")
     print(f"  Removed: {len(changes['removed'])}")
     print(f"  Changed: {len(changes['changed'])}")
-
-    # Update state with current doctors
-    new_state = {
-        'doctors': {d['id']: d for d in current_doctors},
-        'location_cache': changes['location_cache']
-    }
 
     # Post to Telegram if there are changes
     if total_changes > 0:
