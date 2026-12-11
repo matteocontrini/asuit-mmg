@@ -102,7 +102,24 @@ On subsequent runs, the script will:
 
 ## Automation
 
-Schedule the scraper to run periodically using cron.
+The script runs once and exits, so schedule it with cron or a similar tool. Keep `DATA_DIR` on persistent storage: without the state file, the next run only initializes it again.
+
+### Railway
+
+[`.railway/railway.py`](.railway/railway.py) defines the Railway project with [Infrastructure as Code](https://docs.railway.com/infrastructure-as-code). It creates:
+
+- A `scraper` service that deploys the `main` branch and runs every hour (UTC)
+- A volume mounted at `/data`, where the service stores `doctor_state.json`
+
+To create or update the project:
+
+1. Install the [Railway CLI](https://docs.railway.com/cli) and log in with `railway login`.
+2. Link the directory to a Railway project with `railway link`, or create a new project with `railway init`.
+3. Preview the changes with `uv run railway config plan`. `uv run` lets the CLI import `railway_sdk` from the project's virtual environment.
+4. Apply them with `uv run railway config apply`.
+5. Set `BOT_TOKEN` and `CHANNEL_ID` on the service in the Railway dashboard. The configuration ignores these variables, so that they stay out of the repository.
+
+To change the search, edit `SEARCH_MODE` and `AMBITO_NAME` (or `COMUNE_CODE`) in `.railway/railway.py` and apply again.
 
 ## How it works
 
