@@ -249,18 +249,26 @@ def scrape_doctor_list() -> list[dict[str, Any]]:
         requests.RequestException: on HTTP errors
         ValueError: if the page structure doesn't match the expected format
     """
+    print(f"Fetching comuni list: {COMUNE_LIST_URL}")
     soup = fetch_page(COMUNE_LIST_URL)
-    comuni = select_comuni(parse_comuni(soup))
+    all_comuni = parse_comuni(soup)
     doctor_ids = parse_doctor_ids(soup)
-    print(f"Searching comuni: {', '.join(c['name'] for c in comuni)}")
+    print(f"Found {len(all_comuni)} comuni and {len(doctor_ids)} doctor codes")
+
+    comuni = select_comuni(all_comuni)
+    print(f"Searching {len(comuni)} comuni: {', '.join(c['name'] for c in comuni)}")
 
     doctors: dict[str, dict[str, Any]] = {}
-    for comune in comuni:
+    for index, comune in enumerate(comuni, start=1):
         # Rate limiting
         time.sleep(1)
 
-        page = fetch_page(get_comune_search_url(comune['code']))
-        for row in parse_comune_results(page):
+        url = get_comune_search_url(comune['code'])
+        print(f"[{index}/{len(comuni)}] {comune['name']} ({comune['code']}): {url}")
+        rows = parse_comune_results(fetch_page(url))
+        print(f"[{index}/{len(comuni)}] {comune['name']}: {len(rows)} doctors")
+
+        for row in rows:
             doctor_id = doctor_ids.get(row['path'])
             if not doctor_id:
                 print(f"Warning: No doctor code found for {row['path']}, using the path as ID")
