@@ -129,26 +129,30 @@ The script reads the [ASUIT doctor search](https://www.asuit.tn.it/mmgpls?search
 2. It searches each comune and reads the name and availability of each doctor. A doctor who works in more than one comune appears in each search, so the script collects all their comuni.
 3. It identifies each doctor by their numeric code, taken from the search-by-name dropdown.
 4. It compares the doctors with `doctor_state.json` and finds the doctors added, the doctors removed and the changes in availability.
-5. If there are changes, it posts one Telegram message, with added doctors grouped by availability and a button that links to the search page.
+5. If there are changes, it posts one Telegram [rich message](https://core.telegram.org/bots/api#rich-messages), with a table for each kind of change. Each name links to the doctor page, except for removed doctors.
 6. It saves the current doctors to `doctor_state.json`.
 
 ## Telegram message example
 
-```
-🏥 Aggiornamento medici di medicina generale
+```markdown
+## 🏥 Aggiornamento medici di medicina generale
 
-➕ Medici aggiunti (2):
+### ➕ Medici aggiunti (2)
 
-Disponibile:
-  • **ROSSI MARIO** (ARCO, RIVA DEL GARDA)
+| Medico | Comune | Disponibilità |
+|---|---|---|
+| **[ROSSI MARIO](https://www.asuit.tn.it/mmgpls/rossi-mario)** | ARCO, RIVA DEL GARDA | Disponibile |
+| **[BIANCHI LAURA](https://www.asuit.tn.it/mmgpls/bianchi-laura)** | LEDRO | Limitata |
 
-Limitata:
-  • **BIANCHI LAURA** (LEDRO)
+### ➖ Medici rimossi (1)
 
-➖ Medici rimossi (1):
-  • **VERDI GIOVANNI** (DRO)
+| Medico | Comune | Disponibilità |
+|---|---|---|
+| **VERDI GIOVANNI** | DRO | Disponibile |
 
-🔄 Cambio disponibilità (1):
-  • **NERI PAOLO** (ARCO)
-    Non disponibile → Disponibile
+### 🔄 Cambio disponibilità (1)
+
+| Medico | Comune | Disponibilità |
+|---|---|---|
+| **[NERI PAOLO](https://www.asuit.tn.it/mmgpls/neri-paolo)** | ARCO | Non disponibile → Disponibile |
 ```

@@ -4,13 +4,14 @@ import os
 import re
 import time
 from typing import Any
+from urllib.parse import quote
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup, Tag
 from dotenv import load_dotenv
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Bot
 
 
 BASE_URL = 'https://www.asuit.tn.it'
@@ -91,16 +92,14 @@ def get_comune_search_url(comune_code: str) -> str:
     return f"{SEARCH_PAGE_URL}?search_type=comune&codice_comune={comune_code}&cerca_mmg=1"
 
 
-def get_button_url() -> str:
+def get_doctor_url(path: str) -> str:
     """
-    Build the URL for the Telegram message button.
+    Build the URL of a doctor page.
 
-    Returns:
-        The results page in comune mode, the comune search page in ambito mode
+    Args:
+        path: page path from the search results (e.g., /mmgpls/andreasi-giacomo)
     """
-    if os.getenv('SEARCH_MODE', '').lower() == 'comune':
-        return get_comune_search_url(os.getenv('COMUNE_CODE', ''))
-    return COMUNE_LIST_URL
+    return BASE_URL + quote(path, safe='/')
 
 
 def validate_search_config() -> None:
@@ -255,6 +254,7 @@ def scrape_doctor_list() -> list[dict[str, Any]]:
         - id: doctor code (or the page path if the code is missing)
         - name: last name and first name, as shown on the website
         - availability: availability label (e.g., Disponibile, Limitata)
+        - path: page path of the doctor (e.g., /mmgpls/andreasi-giacomo)
         - locations: names of the searched comuni where the doctor works
 
     Raises:
@@ -290,6 +290,7 @@ def scrape_doctor_list() -> list[dict[str, Any]]:
                 'id': doctor_id,
                 'name': row['name'],
                 'availability': row['availability'],
+                'path': row['path'],
                 'locations': [],
             })
             if comune['name'] not in doctor['locations']:
@@ -339,64 +340,66 @@ def detect_changes(
 # Telegram Functions
 
 def escape_markdown(text: str) -> str:
-    """Escape special characters for Telegram MarkdownV2."""
-    special_chars = ['_', '*', '[', ']', '(', ')', '~', '`', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!']
-    for char in special_chars:
-        text = text.replace(char, f'\\{char}')
-    return text
+    """Escape the characters that Markdown and table cells treat as syntax."""
+    return re.sub(r'([\\`*_\[\]<>|~#!])', r'\\\1', text)
 
 
-def format_doctor(doctor: dict[str, Any]) -> str:
-    """Format single doctor entry."""
+def format_doctor_row(doctor: dict[str, Any], availability: str, link: bool = True) -> str:
+    """
+    Format a doctor as a table row with name, comuni and availability.
+
+    Args:
+        doctor: doctor dict from scrape_doctor_list() or from the state
+        availability: text for the availability cell
+        link: link the name to the doctor page
+    """
+    name = escape_markdown(doctor['name'])
+    if link and doctor.get('path'):
+        name = f"[{name}]({get_doctor_url(doctor['path'])})"
     locations = ', '.join(doctor.get('locations', [])) or 'N/A'
-    return f"  • *{escape_markdown(doctor['name'])}* \\({escape_markdown(locations)}\\)"
+    return f"| **{name}** | {escape_markdown(locations)} | {escape_markdown(availability)} |"
+
+
+def format_table(title: str, rows: list[str]) -> str:
+    """Format a message section with a heading and a table of doctors."""
+    return '\n'.join([
+        f"### {title} ({len(rows)})",
+        "",
+        "| Medico | Comune | Disponibilità |",
+        "|---|---|---|",
+        *rows,
+    ])
 
 
 def format_telegram_message(changes: dict[str, Any]) -> str:
     """
-    Format changes into a Telegram message with MarkdownV2.
+    Format changes into a Telegram rich message in Markdown.
 
     Args:
         changes: dict from detect_changes()
-
-    Returns:
-        Formatted message string with proper escaping
     """
-    message_parts = []
+    sections = ["## 🏥 Aggiornamento medici di medicina generale"]
 
-    # Header
-    message_parts.append("🏥 *Aggiornamento medici di medicina generale*")
-
-    # Added doctors
     if changes['added']:
-        message_parts.append(f"➕ *Medici aggiunti* \\({len(changes['added'])}\\):")
+        sections.append(format_table("➕ Medici aggiunti", [
+            format_doctor_row(doctor, doctor['availability'])
+            for doctor in changes['added']
+        ]))
 
-        # Group added doctors by availability
-        availability_groups: dict[str, list] = {}
-        for doctor in changes['added']:
-            availability_groups.setdefault(doctor['availability'], []).append(doctor)
-
-        for avail_status, doctors in availability_groups.items():
-            message_parts.append(f"\n_{escape_markdown(avail_status)}_:")
-            for doctor in doctors:
-                message_parts.append(format_doctor(doctor))
-
-    # Removed doctors
+    # Leave removed doctors without a link, because their page may no longer exist
     if changes['removed']:
-        message_parts.append(f"\n➖ *Medici rimossi* \\({len(changes['removed'])}\\):")
-        for doctor in changes['removed']:
-            message_parts.append(format_doctor(doctor))
+        sections.append(format_table("➖ Medici rimossi", [
+            format_doctor_row(doctor, doctor['availability'], link=False)
+            for doctor in changes['removed']
+        ]))
 
-    # Changed availability
     if changes['changed']:
-        message_parts.append(f"\n🔄 *Cambio disponibilità* \\({len(changes['changed'])}\\):")
-        for doctor, old_avail, new_avail in changes['changed']:
-            message_parts.append(
-                f"{format_doctor(doctor)}\n"
-                f"    {escape_markdown(old_avail)} → {escape_markdown(new_avail)}"
-            )
+        sections.append(format_table("🔄 Cambio disponibilità", [
+            format_doctor_row(doctor, f"{old_avail} → {new_avail}")
+            for doctor, old_avail, new_avail in changes['changed']
+        ]))
 
-    return '\n'.join(message_parts)
+    return '\n\n'.join(sections)
 
 
 async def post_to_telegram(changes: dict[str, Any]) -> None:
@@ -414,22 +417,16 @@ async def post_to_telegram(changes: dict[str, Any]) -> None:
 
     message = format_telegram_message(changes)
 
-    # Check message length (Telegram limit is 4096 characters)
-    if len(message) > 4000:
-        print("Warning: Message exceeds 4000 characters, might be truncated")
+    # Check the rich message limits: 32768 characters and 500 blocks, where each table row is a block
+    total_changes = len(changes['added']) + len(changes['removed']) + len(changes['changed'])
+    if len(message) > 32768 or total_changes > 450:
+        print("Warning: Message might exceed the Telegram rich message limits")
 
-    # Create inline keyboard with link to search page
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔗 Cerca medico", url=get_button_url())]
-    ])
-
-    await bot.send_message(
-        chat_id=channel_id,
-        text=message,
-        parse_mode='MarkdownV2',
-        reply_markup=keyboard,
-        disable_web_page_preview=True
-    )
+    # Send with do_api_request, because python-telegram-bot doesn't support sendRichMessage
+    await bot.do_api_request('sendRichMessage', api_kwargs={
+        'chat_id': channel_id,
+        'rich_message': {'markdown': message},
+    })
 
 
 def main() -> int:
