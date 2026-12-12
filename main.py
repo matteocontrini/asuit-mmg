@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 import re
@@ -11,7 +10,6 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup, Tag
 from dotenv import load_dotenv
-from telegram import Bot
 
 
 BASE_URL = 'https://www.asuit.tn.it'
@@ -402,7 +400,7 @@ def format_telegram_message(changes: dict[str, Any]) -> str:
     return '\n\n'.join(sections)
 
 
-async def post_to_telegram(changes: dict[str, Any]) -> None:
+def post_to_telegram(changes: dict[str, Any]) -> None:
     """
     Post changes to Telegram channel.
 
@@ -410,11 +408,9 @@ async def post_to_telegram(changes: dict[str, Any]) -> None:
         changes: dict from detect_changes()
 
     Raises:
-        telegram.error.TelegramError: on posting failures
+        requests.RequestException: on network errors
+        RuntimeError: if Telegram rejects the message or the response isn't JSON
     """
-    bot = Bot(token=os.getenv('BOT_TOKEN'))
-    channel_id = os.getenv('CHANNEL_ID')
-
     message = format_telegram_message(changes)
 
     # Check the rich message limits: 32768 characters and 500 blocks, where each table row is a block
@@ -422,11 +418,21 @@ async def post_to_telegram(changes: dict[str, Any]) -> None:
     if len(message) > 32768 or total_changes > 450:
         print("Warning: Message might exceed the Telegram rich message limits")
 
-    # Send with do_api_request, because python-telegram-bot doesn't support sendRichMessage
-    await bot.do_api_request('sendRichMessage', api_kwargs={
-        'chat_id': channel_id,
-        'rich_message': {'markdown': message},
-    })
+    response = requests.post(
+        f"https://api.telegram.org/bot{os.getenv('BOT_TOKEN')}/sendRichMessage",
+        json={
+            'chat_id': os.getenv('CHANNEL_ID'),
+            'rich_message': {'markdown': message},
+        },
+        timeout=20,
+    )
+
+    try:
+        body = response.json()
+    except requests.JSONDecodeError:
+        raise RuntimeError(f"Telegram error {response.status_code}: {response.text[:200]}")
+    if not body.get('ok'):
+        raise RuntimeError(f"Telegram error {body.get('error_code')}: {body.get('description')}")
 
 
 def main() -> int:
@@ -479,7 +485,7 @@ def main() -> int:
 
     # Post to Telegram if there are changes
     if total_changes > 0:
-        asyncio.run(post_to_telegram(changes))
+        post_to_telegram(changes)
         print("✓ Posted changes to Telegram")
     else:
         print("No changes to post")
