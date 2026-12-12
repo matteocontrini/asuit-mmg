@@ -185,9 +185,10 @@ def parse_comune_results(soup: BeautifulSoup) -> list[dict[str, str]]:
     Raises:
         ValueError: if the page structure doesn't match the expected format
     """
-    # Read the results from the MMG card, because the PLS card has its own
-    mmg_dropdown = soup.find(id='comune_mmg_dropdown')
-    mmg_card = mmg_dropdown.find_parent(class_='card') if mmg_dropdown else None
+    # Read the results from the MMG card, because the PLS card has its own.
+    # Find the card by its header, because some comune pages omit the comune dropdown.
+    mmg_header = soup.select_one('.mmg-header')
+    mmg_card = mmg_header.find_parent(class_='card') if mmg_header else None
     results = mmg_card.select_one('.search-results-comune') if isinstance(mmg_card, Tag) else None
     if results is None:
         raise ValueError("MMG results container not found in page")
