@@ -6,6 +6,8 @@ import time
 from typing import Any
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup, Tag
 from dotenv import load_dotenv
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
@@ -21,6 +23,15 @@ COMUNE_LIST_URL = f'{SEARCH_PAGE_URL}?search_type=comune'
 # Reinitialize state files with another version, so that a format change
 # doesn't report every doctor as changed
 STATE_VERSION = 2
+
+# Retry failed requests 3 times (after 0s, 10s, 20s), because the ASUIT website
+# sometimes stops responding for a few seconds
+session = requests.Session()
+session.mount('https://', HTTPAdapter(max_retries=Retry(
+    total=3,
+    backoff_factor=5,
+    status_forcelist=[429, 500, 502, 503, 504],
+)))
 
 
 # Configuration Functions
@@ -120,7 +131,7 @@ def fetch_page(url: str) -> BeautifulSoup:
     Raises:
         requests.RequestException: on HTTP errors
     """
-    response = requests.get(url, timeout=30)
+    response = session.get(url, timeout=20)
     response.raise_for_status()
     return BeautifulSoup(response.text, 'html.parser')
 
