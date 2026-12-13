@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import time
@@ -23,10 +24,25 @@ COMUNE_LIST_URL = f'{SEARCH_PAGE_URL}?search_type=comune'
 # doesn't report every doctor as changed
 STATE_VERSION = 2
 
+class LoggingRetry(Retry):
+    """Retry that prints each retry to stdout."""
+
+    def increment(self, method=None, url=None, response=None, error=None, *args, **kwargs):
+        # Call the parent first, so that nothing is printed when it raises
+        # because no retries are left
+        new_retry = super().increment(method, url, response, error, *args, **kwargs)
+        reason = error if error else f'HTTP {response.status}'
+        print(f"Retrying {method} {url} after {reason} ({new_retry.total} retries left)")
+        return new_retry
+
+
+# Hide urllib3 retry warnings on stderr, because LoggingRetry prints them to stdout
+logging.getLogger('urllib3.connectionpool').setLevel(logging.ERROR)
+
 # Retry failed requests 3 times (after 0s, 10s, 20s), because the ASUIT website
 # sometimes stops responding for a few seconds
 session = requests.Session()
-session.mount('https://', HTTPAdapter(max_retries=Retry(
+session.mount('https://', HTTPAdapter(max_retries=LoggingRetry(
     total=3,
     backoff_factor=5,
     status_forcelist=[429, 500, 502, 503, 504],
