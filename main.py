@@ -128,7 +128,9 @@ def fetch_page(url: str) -> BeautifulSoup:
     Raises:
         requests.RequestException: on HTTP errors
     """
-    response = session.get(url, timeout=20)
+    # Add a unique parameter to skip the website cache. The website sometimes
+    # caches pages without the comuni or the doctors for hours.
+    response = session.get(url, params={'_': time.time_ns()}, timeout=20)
     response.raise_for_status()
     return BeautifulSoup(response.text, 'html.parser')
 
