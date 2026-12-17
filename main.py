@@ -461,14 +461,27 @@ def post_to_telegram(changes: dict[str, Any]) -> None:
     if len(message) > 32768 or total_changes > 450:
         print("Warning: Message might exceed the Telegram rich message limits")
 
-    response = requests.post(
-        f"https://api.telegram.org/bot{os.getenv('BOT_TOKEN')}/sendRichMessage",
-        json={
-            'chat_id': os.getenv('CHANNEL_ID'),
-            'rich_message': {'markdown': message},
-        },
-        timeout=20,
-    )
+    # Retry up to 3 times when the connection fails. Don't retry read timeouts,
+    # because Telegram might have already posted the message
+    retries_left = 3
+    while True:
+        try:
+            response = requests.post(
+                f"https://api.telegram.org/bot{os.getenv('BOT_TOKEN')}/sendRichMessage",
+                json={
+                    'chat_id': os.getenv('CHANNEL_ID'),
+                    'rich_message': {'markdown': message},
+                },
+                timeout=20,
+            )
+            break
+        except requests.ConnectionError as e:
+            if retries_left == 0:
+                raise
+            retries_left -= 1
+            # Print only the error type, because the error message can contain the bot token
+            print(f"Retrying Telegram post after {type(e).__name__} ({retries_left} retries left)")
+            time.sleep(5)
 
     try:
         body = response.json()
