@@ -100,6 +100,15 @@ On subsequent runs, the script will:
 4. Post changes to Telegram (if any)
 5. Update the state file
 
+### Incomplete data
+
+The ASUIT website is bugged and sometimes returns pages with no data. For this reason, the script skips the run, without posting or updating the state, when:
+
+- The website reports that the comuni data isn't available.
+- A comune has no doctors, but it had at least one in the state file.
+
+This will be removed once ASUIT fixes the website.
+
 ## Automation
 
 The script runs once and exits, so schedule it with cron or a similar tool. Keep `DATA_DIR` on persistent storage: without the state file, the next run only initializes it again.

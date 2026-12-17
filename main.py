@@ -24,6 +24,11 @@ COMUNE_LIST_URL = f'{SEARCH_PAGE_URL}?search_type=comune'
 # doesn't report every doctor as changed
 STATE_VERSION = 2
 
+
+class IncompleteDataError(Exception):
+    """The website responded, but some comuni or doctors are temporarily missing."""
+
+
 class LoggingRetry(Retry):
     """Retry that prints each retry to stdout."""
 
@@ -162,10 +167,13 @@ def parse_comuni(soup: BeautifulSoup) -> list[dict[str, str]]:
         - ambito: group of comuni (e.g., TN - SANITARIO CENTRO SUD 2)
 
     Raises:
-        ValueError: if the dropdown is missing or empty
+        IncompleteDataError: if the website says that the comuni are unavailable
+        ValueError: if the dropdown is missing or empty for another reason
     """
     options = soup.select('#comune_mmg_dropdown .medico-dropdown-option')
     if not options:
+        if soup.find(string=re.compile('No municipality data available')):
+            raise IncompleteDataError("The website returned no comuni data")
         raise ValueError("Comune dropdown not found or empty")
 
     comuni = []
@@ -261,9 +269,19 @@ def select_comuni(comuni: list[dict[str, str]]) -> list[dict[str, str]]:
     return selected
 
 
-def scrape_doctor_list() -> list[dict[str, Any]]:
+def get_known_comuni(state: dict[str, Any] | None) -> set[str]:
+    """Get the names of the comuni that have at least one doctor in the state."""
+    if state is None:
+        return set()
+    return {name for doctor in state['doctors'].values() for name in doctor['locations']}
+
+
+def scrape_doctor_list(known_comuni: set[str]) -> list[dict[str, Any]]:
     """
     Scrape the MMG of the configured comuni from the ASUIT website.
+
+    Args:
+        known_comuni: names of the comuni that had doctors in the previous run
 
     Returns:
         List of doctor dicts with keys:
@@ -275,6 +293,8 @@ def scrape_doctor_list() -> list[dict[str, Any]]:
 
     Raises:
         requests.RequestException: on HTTP errors
+        IncompleteDataError: if the comuni data is unavailable, or if a comune
+            in known_comuni has no doctors
         ValueError: if the page structure doesn't match the expected format
     """
     print(f"Fetching comuni list: {COMUNE_LIST_URL}")
@@ -295,6 +315,11 @@ def scrape_doctor_list() -> list[dict[str, Any]]:
         print(f"[{index}/{len(comuni)}] {comune['name']} ({comune['code']}): {url}")
         rows = parse_comune_results(fetch_page(url))
         print(f"[{index}/{len(comuni)}] {comune['name']}: {len(rows)} doctors")
+
+        # Reject an empty result only for comuni that had doctors, because the
+        # website sometimes omits them, but some small comuni never have any
+        if not rows and comune['name'] in known_comuni:
+            raise IncompleteDataError(f"{comune['name']} has no doctors, but it had some in the previous run")
 
         for row in rows:
             doctor_id = doctor_ids.get(row['path'])
@@ -472,7 +497,12 @@ def main() -> int:
         print(f"Loaded state with {len(state['doctors'])} doctors")
 
     # Scrape current doctor list
-    current_doctors = scrape_doctor_list()
+    try:
+        current_doctors = scrape_doctor_list(get_known_comuni(state))
+    except IncompleteDataError as e:
+        # Keep the previous state, so that the next run compares with complete data
+        print(f"Skipping this run: {e}")
+        return 0
     print(f"Scraped {len(current_doctors)} doctors")
 
     if not current_doctors:
